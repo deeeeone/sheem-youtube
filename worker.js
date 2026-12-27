@@ -198,14 +198,21 @@ function match(want, candidates) {
 	let best = null, top = 0;
 	for (const c of candidates) {
 		const p = parse(c.title, want.artists);
-		if (!w.core || p.core !== w.core || p.versions !== w.versions) continue;
+		if (!w.core || p.versions !== w.versions) continue;
+		// Exact core match, or the want core is a prefix of the candidate core
+		// (YouTube adds subtitle tags like "(Brown Skin like Eva)" after the title).
+		const coreMatch = p.core === w.core
+			|| (w.core.length >= 4 && p.core.startsWith(w.core + ' '))
+			|| (p.core.length >= 4 && w.core.startsWith(p.core + ' '));
+		if (!coreMatch) continue;
 		if (who.size && ![...people(c.artists)].some((a) => who.has(a))) continue;
 		const off = want.duration && c.duration ? Math.abs(want.duration - c.duration) : null;
 		if (off !== null && maxOff !== null && off > maxOff) continue;
 		const score = 1
 			+ (album && parse(c.album).core === album ? 3 : 0)
 			+ (off === null ? 0 : Math.max(0, 2 - off / 8))
-			+ (plain(c.title) === plain(want.title) ? 1 : 0);
+			+ (plain(c.title) === plain(want.title) ? 1 : 0)
+			+ (p.core === w.core ? 2 : 0); // prefer exact core matches
 		if (score > top) {
 			top = score;
 			best = c;
@@ -219,6 +226,8 @@ function match(want, candidates) {
 const UA_ANDROID = 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip';
 const UA_WEB = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const CTX_ANDROID = { client: { clientName: 'ANDROID', clientVersion: '20.10.38', androidSdkVersion: 30, hl: 'en', gl: 'US' } };
+const CTX_IOS = { client: { clientName: 'IOS', clientVersion: '20.10.4', hl: 'en', gl: 'US', deviceModel: 'iPhone16,2', userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)', osName: 'iPhone', osVersion: '17.5.1.21F90' } };
+const UA_IOS = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
 const CTX_WEB = { client: { clientName: 'WEB', clientVersion: '2.20241201.01.00', hl: 'en', gl: 'US', clientScreen: 'EMBED' } };
 const DEEZER = 'https://api.deezer.com';
 
@@ -227,7 +236,16 @@ async function postJson(url, body, ua = UA_ANDROID) {
 	try {
 		res = await fetch(url, {
 			method: 'POST',
-			headers: { 'Content-Type': 'application/json', 'User-Agent': ua },
+			headers: {
+				'Content-Type': 'application/json',
+				'User-Agent': ua,
+				'Accept': '*/*',
+				'Accept-Language': 'en-US,en;q=0.9',
+				'Origin': 'https://music.youtube.com',
+				'Referer': 'https://music.youtube.com/',
+				'X-YouTube-Client-Name': 'ANDROID',
+				'X-YouTube-Client-Version': '20.10.38'
+			},
 			body: JSON.stringify(body),
 			signal: AbortSignal.timeout(10000)
 		});
@@ -265,10 +283,20 @@ async function getJson(url, ttl = 600) {
 
 /** Search YouTube Music and shape the results as candidates for `match`. */
 async function ytSearch(query, limit = 10) {
-	const data = await postJson('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
-		context: CTX_WEB,
-		query
-	}, UA_WEB);
+	// Try music.youtube.com first, fall back to www.youtube.com if blocked.
+	let data;
+	try {
+		data = await postJson('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+			context: CTX_WEB,
+			query
+		}, UA_WEB);
+	} catch (e) {
+		if (!(e instanceof Failed) || e.status !== 502) throw e;
+		data = await postJson('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+			context: CTX_WEB,
+			query
+		}, UA_WEB);
+	}
 	const vids = [];
 	const walk = (node) => {
 		if (!node) return;
@@ -325,10 +353,21 @@ async function findVideo(want) {
 
 /** Every playable audio link for a YouTube video id, best quality first. */
 async function streamLinks(id) {
-	const data = await postJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-		context: CTX_ANDROID,
-		videoId: id
-	});
+	// Try ANDROID first (best quality), fall back to IOS if blocked.
+	let data;
+	try {
+		data = await postJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+			context: CTX_ANDROID,
+			videoId: id
+		}, UA_ANDROID);
+	} catch (e) {
+		if (!(e instanceof Failed) || e.status !== 502) throw e;
+		// Retry with IOS client.
+		data = await postJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+			context: CTX_IOS,
+			videoId: id
+		}, UA_IOS);
+	}
 	const formats = data?.streamingData?.adaptiveFormats ?? [];
 	const audio = formats.filter((f) => f?.url && (f.mimeType ?? '').includes('audio'));
 	// Deduplicate by itag+container, keep highest bitrate.
