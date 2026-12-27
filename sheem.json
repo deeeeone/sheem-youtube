@@ -1,0 +1,18 @@
+{
+  "id": "com.example.youtube",
+  "name": "YouTube",
+  "description": "Play songs from YouTube Music, matched by Deezer track",
+  "version": "1.0.0",
+  "licence": "MIT",
+  "entry": "worker.js",
+  "does": [
+    "stream"
+  ],
+  "hosts": [
+    "music.youtube.com",
+    "www.youtube.com",
+    "api.deezer.com"
+  ],
+  "settings": [],
+  "resources": []
+}
