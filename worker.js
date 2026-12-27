@@ -366,7 +366,7 @@ async function streamLinks(id) {
 
 export default addon({
 	manifest: {
-		id: 'com.example.youtube',
+		id: 'com.deeeeone.youtube',
 		name: 'YouTube',
 		version: '1.0.0',
 		description: 'Play songs from YouTube Music, matched by Deezer track',
