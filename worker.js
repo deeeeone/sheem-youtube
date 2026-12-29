@@ -189,13 +189,13 @@ function match(want, candidates) {
 	const code = (s) => String(s).replace(/[^a-z0-9]/gi, '').toUpperCase();
 	if (want.isrc) {
 		const hit = candidates.find((c) => [c.isrc].flat().some((x) => x && code(x) === code(want.isrc)));
-		if (hit) return hit;
+		if (hit) return [hit];
 	}
 	const w = parse(want.title, want.artists), who = people(want.artists), album = parse(want.album).core;
 	// YouTube videos often run longer than the studio track (intros, outros),
 	// so the duration window is wider than for a pure audio catalog.
 	const maxOff = want.duration ? Math.max(8, want.duration * 0.12) : null;
-	let best = null, top = 0;
+	const ranked = [];
 	for (const c of candidates) {
 		const p = parse(c.title, want.artists);
 		if (!w.core || p.versions !== w.versions) continue;
@@ -205,7 +205,12 @@ function match(want, candidates) {
 			|| (w.core.length >= 4 && p.core.startsWith(w.core + ' '))
 			|| (p.core.length >= 4 && w.core.startsWith(p.core + ' '));
 		if (!coreMatch) continue;
-		if (who.size && ![...people(c.artists)].some((a) => who.has(a))) continue;
+		// Channel names often carry the artist plus a suffix ("Queen Official",
+		// "TheKillersMusic"), so a substring either way counts as the same person.
+		if (who.size && ![...people(c.artists)].some((a) => [...who].some((w) => {
+			const x = a.replace(/\s+/g, ''), y = w.replace(/\s+/g, '');
+			return x.includes(y) || y.includes(x);
+		}))) continue;
 		const off = want.duration && c.duration ? Math.abs(want.duration - c.duration) : null;
 		if (off !== null && maxOff !== null && off > maxOff) continue;
 		const score = 1
@@ -213,12 +218,12 @@ function match(want, candidates) {
 			+ (off === null ? 0 : Math.max(0, 2 - off / 8))
 			+ (plain(c.title) === plain(want.title) ? 1 : 0)
 			+ (p.core === w.core ? 2 : 0); // prefer exact core matches
-		if (score > top) {
-			top = score;
-			best = c;
-		}
+		ranked.push({ c, score });
 	}
-	return best;
+	// Best first. The stream handler walks the list until one video plays, so
+	// a single gated or unavailable video does not sink the whole song.
+	ranked.sort((a, b) => b.score - a.score);
+	return ranked.slice(0, 3).map((r) => r.c);
 }
 
 /* ---- YouTube Music / YouTube InnerTube ---- */
@@ -230,6 +235,17 @@ const CTX_IOS = { client: { clientName: 'IOS', clientVersion: '20.10.4', hl: 'en
 const UA_IOS = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
 const CTX_WEB = { client: { clientName: 'WEB', clientVersion: '2.20241201.01.00', hl: 'en', gl: 'US', clientScreen: 'EMBED' } };
 const DEEZER = 'https://api.deezer.com';
+
+/**
+ * Optional relay for YouTube API calls. When globalThis.SHEEM_YT_RELAY is set
+ * (a Cloudflare Worker forwarder), YouTube requests are routed through it so a
+ * datacenter IP is not bot-detected by YouTube's player endpoint. Left unset on
+ * Cloudflare Workers, where the egress IP is already clean.
+ */
+const yt = (url) => {
+	const relay = globalThis.SHEEM_YT_RELAY;
+	return relay ? `${relay.replace(/\/+$/, '')}/?u=${encodeURIComponent(url)}` : url;
+};
 
 async function postJson(url, body, ua = UA_ANDROID) {
 	let res;
@@ -243,6 +259,9 @@ async function postJson(url, body, ua = UA_ANDROID) {
 				'Accept-Language': 'en-US,en;q=0.9',
 				'Origin': 'https://music.youtube.com',
 				'Referer': 'https://music.youtube.com/',
+				// The consent cookie marks the request as a real user session and
+				// keeps YouTube's bot gate off the player answers.
+				'Cookie': 'SOCS=CAI',
 				'X-YouTube-Client-Name': 'ANDROID',
 				'X-YouTube-Client-Version': '20.10.38'
 			},
@@ -339,34 +358,41 @@ async function resolveWant(want) {
 	};
 }
 
-/** Find the YouTube video that is the same recording, or null. */
+/** Find the YouTube videos that are the same recording, best first. */
 async function findVideo(want) {
 	const title = parse(want.title, want.artists).core;
-	if (!title) return null;
+	if (!title) return [];
 	const queries = [[title, want.artists?.[0]].filter(Boolean).join(' '), title];
 	for (const query of [...new Set(queries)]) {
 		const found = match(want, await ytSearch(query));
-		if (found) return found;
+		if (found.length) {
+			const seen = new Set();
+			return found.filter((v) => !seen.has(v.id) && seen.add(v.id));
+		}
 	}
-	return null;
+	return [];
 }
 
 /** Every playable audio link for a YouTube video id, best quality first. */
 async function streamLinks(id) {
-	// Try ANDROID first (best quality), fall back to IOS if blocked.
+	// YouTube's bot gate ("Sign in to confirm you're not a bot") answers per
+	// egress window, so the player calls are fired in parallel waves: concurrent
+	// relay trips land on different windows, and a second wave after a pause
+	// catches the flip when a whole wave was gated. ANDROID answers best, IOS
+	// is the fallback client.
+	const player = (context, ua) => postJson(yt('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'), { context, videoId: id }, ua);
+	const hasFormats = (d) => (d?.streamingData?.adaptiveFormats ?? []).length > 0;
 	let data;
-	try {
-		data = await postJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-			context: CTX_ANDROID,
-			videoId: id
-		}, UA_ANDROID);
-	} catch (e) {
-		if (!(e instanceof Failed) || e.status !== 502) throw e;
-		// Retry with IOS client.
-		data = await postJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-			context: CTX_IOS,
-			videoId: id
-		}, UA_IOS);
+	for (let round = 0; round < 2 && !hasFormats(data); round++) {
+		if (round) await new Promise((resolve) => setTimeout(resolve, 2000));
+		for (const answer of await Promise.allSettled([
+			player(CTX_ANDROID, UA_ANDROID), player(CTX_ANDROID, UA_ANDROID),
+			player(CTX_IOS, UA_IOS), player(CTX_IOS, UA_IOS)
+		])) {
+			if (answer.status !== 'fulfilled') continue;
+			if (hasFormats(answer.value)) { data = answer.value; break; }
+			data ??= answer.value; // keep the first complete answer as a fallback
+		}
 	}
 	const formats = data?.streamingData?.adaptiveFormats ?? [];
 	const audio = formats.filter((f) => f?.url && (f.mimeType ?? '').includes('audio'));
@@ -415,8 +441,13 @@ export default addon({
 		// Fill gaps from the Deezer track first, so a bare Deezer id still finds a song.
 		const w = await resolveWant(want);
 		if (!w.title) return [];
-		const video = await findVideo(w);
-		if (!video) return [];
-		return streamLinks(video.id);
+		const videos = await findVideo(w);
+		// Walk the ranked matches until one video's player answers with streams;
+		// one gated or unavailable video should not sink the whole song.
+		for (const video of videos) {
+			const streams = await streamLinks(video.id);
+			if (streams.length) return streams;
+		}
+		return [];
 	}
 });

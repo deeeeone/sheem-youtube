@@ -1,0 +1,4 @@
+name = "sheem-yt-proxy"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+account_id = "54b9ca86fb632aab81b0dfd8742d9f87"
