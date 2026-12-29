@@ -44,6 +44,24 @@ WantedBy=multi-user.target
 
 `server.js` listens on `PORT` (default 8095) and hands every request to the addon's `fetch()`. Point an nginx server block at `127.0.0.1:PORT` with your hostname.
 
+**VPS behind a Cloudflare Tunnel (no open ports).** Instead of exposing 80/443, run `cloudflared` on the server so it dials *out* to Cloudflare, and map a hostname to the addon on `localhost:PORT`. A first-level subdomain is simplest, because the zone's free Universal SSL cert (`*.your-domain`) only covers one level:
+
+```sh
+cloudflared tunnel login
+cloudflared tunnel create sheem-youtube
+# /etc/cloudflared/config.yml  (the path the systemd service uses)
+#   tunnel: <id>
+#   credentials-file: /root/.cloudflared/<id>.json
+#   ingress:
+#     - hostname: ytmusic.shambolicious.dpdns.org
+#       service: http://localhost:8095
+#     - service: http_status:404
+cloudflared tunnel route dns sheem-youtube ytmusic.shambolicious.dpdns.org
+cloudflared service install   # runs as a systemd service
+```
+
+The live addon is served at **https://ytmusic.shambolicious.dpdns.org** this way.
+
 ### The relay
 
 YouTube bot-detects datacenter IPs on its player endpoint ("Sign in to confirm
