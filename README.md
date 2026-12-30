@@ -1,77 +1,67 @@
 # Sheem YouTube
 
-A [Sheem](https://sheem.co) addon that finds songs on YouTube Music and returns playable audio stream links, best quality first.
+A [Sheem](https://sheem.co) addon that finds songs on YouTube Music and returns playable audio stream links, best quality first. The whole thing runs on Cloudflare Workers — no VPS, no tunnel.
 
 ## How it works
 
 Sheem sends the addon a song (Deezer id, title, artist, album, duration). The addon:
 
 1. Fills in missing details from the Deezer API when a `deezer` id is given.
-2. Searches YouTube Music via the InnerTube API and picks the video that is the same recording.
-3. Asks YouTube for the video's adaptive audio formats and returns every playable link, sorted by bitrate.
+2. Searches YouTube Music via the InnerTube API and picks the video that is the same recording (title, version tag, artist and duration must all agree).
+3. Asks YouTube's player endpoint for the video's audio formats through the IOS_PRODUCER client, which returns direct, unencrypted `audio/mp4` URLs (itags 139/140) with no PO token and no 60-second cap.
+4. Returns opaque `/audio/<token>` links instead of the googlevideo URLs. The token is AES-GCM sealed (video id + itag + expiry); playback is locked to the `music.sheem.co` referrer when a browser user-agent is present.
 
-It returns up to a dozen streams per song — Opus in WebM, AAC in MP4, from ~30 kbps up to ~390 kbps where YouTube offers a high-quality track.
+`/audio/<token>` serves the full track: the addon caches the bytes in the Workers Cache API (6h TTL) and answers byte-range requests itself, so seeking works. Cold downloads fetch the whole file through the relay in one invocation, since googlevideo URLs are bound to the egress that minted them.
+
+## Architecture
+
+Two Workers:
+
+- **`worker.js`** (repo root, `sheem-youtube`) — the addon. `GET /stream` resolves a song to stream links; `GET /audio/<token>` serves audio.
+- **`proxy/worker.js`** (`sheem-yt-proxy`) — the relay. Two jobs:
+  - `GET|POST /?u=<encoded URL>` forwards InnerTube calls (search + player) to YouTube from Cloudflare egress, strips `cf-*` headers, and caches good JSON for an hour. Gated answers pass through uncached.
+  - `GET /full/<token>` mints a fresh IOS_PRODUCER player answer and downloads the whole track in the same invocation (required — googlevideo binds URLs to the minting egress).
+
+YouTube bot-gates the player endpoint per invocation (~35–45% of fresh calls get "Sign in to confirm you're not a bot"). The addon retries with backoff across several relay hostnames; each retry is a fresh relay invocation and a fresh gate draw. Good player answers are cached by the relay for an hour, so repeat plays skip the gate entirely.
+
+## Deploy
+
+```sh
+# addon
+wrangler deploy                 # repo root
+
+# relay
+cd proxy && wrangler deploy
+```
+
+### Required configuration
+
+**Addon (`wrangler.toml` `[vars]`):**
+
+- `AUDIO_RELAY` — comma-separated relay hostnames. Defaults to the built-in list if unset.
+
+**Secrets (both Workers, same value):**
+
+```sh
+openssl rand -hex 32 | wrangler secret put AUDIO_SECRET        # repo root
+openssl rand -hex 32 | wrangler secret put AUDIO_SECRET        # proxy/
+```
+
+`AUDIO_SECRET` keys the AES-GCM audio tokens. Both Workers must share it or `/audio` links won't open. (The code has a static fallback, but set the secret.)
+
+### Relay hostnames
+
+The relay needs **custom domains on zones other than the addon's `workers.dev` hostname** — a same-zone Worker-to-Worker fetch fails with Cloudflare error 1042. `proxy/wrangler.toml` declares five `custom_domain` routes.
+
+Caution: a wildcard Workers route on a zone (e.g. `*.zone.dev/* -> some-worker`) shadows custom domains on that zone — requests never reach the relay. `heurica.dev` has such a wildcard (`*.heurica.dev/* -> heurica-sites`) and was removed from the relay list for this reason. Check `GET /zones/<id>/workers/routes` before adding a hostname.
 
 ## Files
 
 - `worker.js` — the whole addon, one self-contained module.
+- `proxy/worker.js` + `proxy/wrangler.toml` — the relay Worker.
 - `sheem.json` — the store manifest.
-- `server.js` — a plain Node server that runs the addon on a VPS (small cluster, in-memory cache shim for the Cache API).
-- `proxy/` — an optional Cloudflare Worker relay for YouTube's bot-gated player endpoint.
-
-## Deploy
-
-**Cloudflare Worker.** `wrangler deploy` at the root, or paste `worker.js` into the dashboard as a new Worker.
-
-**VPS (Node).** Copy `worker.js`, `server.js` and `package.json` to the server, then run it behind nginx as a systemd service:
-
-```ini
-# /etc/systemd/system/sheem-youtube.service
-[Unit]
-Description=Sheem YouTube addon (Node server behind nginx)
-After=network.target
-
-[Service]
-WorkingDirectory=/opt/sheem-youtube
-ExecStart=/usr/bin/node server.js
-Environment=PORT=8095
-Environment=YT_RELAY=https://sheem-yt-proxy.streamflix-one.workers.dev
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`server.js` listens on `PORT` (default 8095) and hands every request to the addon's `fetch()`. Point an nginx server block at `127.0.0.1:PORT` with your hostname.
-
-**VPS behind a Cloudflare Tunnel (no open ports).** Instead of exposing 80/443, run `cloudflared` on the server so it dials *out* to Cloudflare, and map a hostname to the addon on `localhost:PORT`. A first-level subdomain is simplest, because the zone's free Universal SSL cert (`*.your-domain`) only covers one level:
-
-```sh
-cloudflared tunnel login
-cloudflared tunnel create sheem-youtube
-# /etc/cloudflared/config.yml  (the path the systemd service uses)
-#   tunnel: <id>
-#   credentials-file: /root/.cloudflared/<id>.json
-#   ingress:
-#     - hostname: ytmusic.shambolicious.dpdns.org
-#       service: http://localhost:8095
-#     - service: http_status:404
-cloudflared tunnel route dns sheem-youtube ytmusic.shambolicious.dpdns.org
-cloudflared service install   # runs as a systemd service
-```
-
-The live addon is served at **https://ytmusic.shambolicious.dpdns.org** this way.
-
-### The relay
-
-YouTube bot-detects datacenter IPs on its player endpoint ("Sign in to confirm
-you're not a bot"), so stream links can come back empty from a VPS. Set
-`YT_RELAY` to a forward relay Worker (`proxy/`): the addon then routes only the
-player calls through it, where Cloudflare's high-reputation egress gets past
-the gate. The relay retries gated answers, caches good ones for an hour, and
-the addon falls back through ranked video matches when one video's player
-answer is gated or unavailable. On Cloudflare Workers the egress is already
-clean, so `YT_RELAY` can be left unset.
+- `server.js` — legacy Node server for the old VPS deployment (unused in the Worker-only setup).
+- `index.html` — demo page.
 
 ## License
 

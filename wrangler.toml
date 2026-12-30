@@ -1,3 +1,7 @@
 name = "sheem-youtube"
 main = "worker.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2026-12-01"
+account_id = "54b9ca86fb632aab81b0dfd8742d9f87"
+
+[vars]
+AUDIO_RELAY = "https://yt-relay.sheem.co,https://yt-relay.cachehound.app,https://yt-relay.mirrage.app,https://yt-relay.youknowi.cyou,https://yt-relay.epsteinanddiddy.party"

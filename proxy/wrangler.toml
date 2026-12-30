@@ -2,3 +2,14 @@ name = "sheem-yt-proxy"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 account_id = "54b9ca86fb632aab81b0dfd8742d9f87"
+
+# Public hostnames on different zones from the addon Worker's workers.dev
+# hostname, so the addon can call the relay without Cloudflare error 1042.
+# The addon cycles through these hosts across retries.
+routes = [
+  { pattern = "yt-relay.sheem.co", custom_domain = true },
+  { pattern = "yt-relay.cachehound.app", custom_domain = true },
+  { pattern = "yt-relay.mirrage.app", custom_domain = true },
+  { pattern = "yt-relay.youknowi.cyou", custom_domain = true },
+  { pattern = "yt-relay.epsteinanddiddy.party", custom_domain = true }
+]

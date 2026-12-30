@@ -42,16 +42,34 @@ function wanted(q) {
 	};
 }
 
-/** Turn handlers into a web server: addon({...}).fetch(request) returns a Response. */
+/** Turn handlers into a web server: addon({...}).fetch(request, env) returns a Response. */
 function addon({ manifest, stream, cache = {} }) {
 	const age = (k, or) => `private, max-age=${cache[k] ?? or}`;
 	const routes = {
 		manifest: async () => reply({ sheem: PROTOCOL, ...manifest }, 200, age('manifest', 300)),
-		stream: async (u) => reply({ streams: (await stream(wanted(u.searchParams))) ?? [] }, 200, age('stream', 0))
+		stream: async (u, request, env) => {
+			try {
+				return reply({ streams: (await stream(wanted(u.searchParams), u, env)) ?? [] }, 200, age('stream', 0));
+			} catch (e) {
+				if (e instanceof Failed) return reply({ error: e.message }, e.status);
+				console.error(e);
+				return reply({ error: 'Something went wrong in this addon' }, 500);
+			}
+		},
+		// Opaque audio link: /audio/<sealed token>. The token hides the video id and
+		// format, and playback is locked to the Sheem music web app.
+		audio: async (u, request, env, ctx) => {
+			if (!allowedReferrer(request)) return reply({ error: 'Forbidden referrer' }, 403);
+			const token = u.pathname.split('/').filter(Boolean).at(-1) ?? '';
+			const payload = await openAudio(token, env?.AUDIO_SECRET);
+			if (!payload?.v || !payload?.i) return reply({ error: 'Invalid audio link' }, 403);
+			if (payload.e && payload.e < Math.floor(Date.now() / 1000)) return reply({ error: 'Audio link expired' }, 403);
+			return serveAudio(request, u, payload, env);
+		}
 	};
 	return {
 		/** @param {Request} request */
-		async fetch(request) {
+		async fetch(request, env = {}, ctx = null) {
 			if (request.method === 'OPTIONS') {
 				return new Response(null, {
 					status: 204,
@@ -67,9 +85,12 @@ function addon({ manifest, stream, cache = {} }) {
 			if (request.method !== 'GET') return reply({ error: 'Only GET' }, 405);
 			const url = new URL(request.url);
 			try {
-				const last = url.pathname.split('/').filter(Boolean).at(-1) ?? '';
-				const route = last === 'manifest.json' ? routes.manifest : last === 'stream' ? routes.stream : null;
-				if (route) return await route(url);
+				const segs = url.pathname.split('/').filter(Boolean);
+				const last = segs.at(-1) ?? '';
+				const route = last === 'manifest.json' ? routes.manifest
+					: last === 'stream' ? routes.stream
+					: segs[0] === 'audio' ? routes.audio : null;
+				if (route) return await route(url, request, env, ctx);
 				return reply({ error: 'Not found' }, 404);
 			} catch (e) {
 				if (e instanceof Failed) return reply({ error: e.message }, e.status);
@@ -78,6 +99,222 @@ function addon({ manifest, stream, cache = {} }) {
 			}
 		}
 	};
+}
+
+/* ---- Opaque audio links (AES-GCM sealed tokens; shared with the relay/VPS) ---- */
+
+const AUDIO_SECRET_FALLBACK = 'sheem-youtube-audio-static-key-v1';
+const encoder = new TextEncoder();
+
+function b64uEncode(bytes) {
+	let s = '';
+	for (const b of bytes) s += String.fromCharCode(b);
+	return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64uDecode(s) {
+	const norm = s.replace(/-/g, '+').replace(/_/g, '/');
+	const bin = atob(norm + '='.repeat((4 - (norm.length % 4)) % 4));
+	return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+async function audioKey(secret) {
+	const raw = await crypto.subtle.digest('SHA-256', encoder.encode(secret || AUDIO_SECRET_FALLBACK));
+	return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+async function sealAudio(payload, secret) {
+	const iv = crypto.getRandomValues(new Uint8Array(12));
+	const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await audioKey(secret), encoder.encode(JSON.stringify(payload))));
+	const out = new Uint8Array(12 + ct.length);
+	out.set(iv);
+	out.set(ct, 12);
+	return b64uEncode(out);
+}
+
+async function openAudio(token, secret) {
+	try {
+		const buf = b64uDecode(token);
+		if (buf.length < 30) return null;
+		const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12) }, await audioKey(secret), buf.subarray(12));
+		return JSON.parse(new TextDecoder().decode(pt));
+	} catch {
+		return null;
+	}
+}
+
+function audioCors() {
+	return {
+		'access-control-allow-origin': 'https://music.sheem.co',
+		'access-control-expose-headers': 'content-length, content-range, accept-ranges',
+		'x-content-type-options': 'nosniff'
+	};
+}
+
+/** Browsers must come from the Sheem music app; native clients without a referrer pass. */
+function allowedReferrer(request) {
+	const ref = request.headers.get('referer') || request.headers.get('origin');
+	if (ref) {
+		try {
+			return new URL(ref).hostname.toLowerCase() === 'music.sheem.co';
+		} catch {
+			return false;
+		}
+	}
+	const ua = request.headers.get('user-agent') || '';
+	return !/mozilla|chrome|safari|firefox|edg\/|applewebkit/i.test(ua);
+}
+
+/* ---- Audio serving: full-track download via the relay, cached and ranged ---- */
+
+const AUDIO_CACHE_TTL = 21600;
+const AUDIO_RELAY = 'https://yt-relay.sheem.co';
+const AUDIO_RELAYS = [
+	'https://yt-relay.sheem.co',
+	'https://yt-relay.cachehound.app',
+	'https://yt-relay.mirrage.app',
+	'https://yt-relay.youknowi.cyou',
+	'https://yt-relay.epsteinanddiddy.party'
+];
+const AUDIO_MAX_BYTES = 64 * 1024 * 1024;
+const AUDIO_TRIES = 12;
+
+// Relay hostnames come from a comma-separated AUDIO_RELAY env var (or the
+// built-in list). Requests cycle through several custom domains, on zones
+// other than the addon's workers.dev hostname: a same-zone fetch fails with
+// Cloudflare error 1042, and each fresh host/connection gets a new egress
+// chance past YouTube's bot gate.
+function relayHosts(env) {
+	const configured = String(env?.AUDIO_RELAY || '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
+	return configured.length ? configured : AUDIO_RELAYS;
+}
+let relayTurn = 0;
+
+function relayFetch(env, path, init = {}) {
+	const hosts = relayHosts(env);
+	const base = hosts[relayTurn++ % hosts.length];
+	return fetch(`${base || AUDIO_RELAY}${path}`, init);
+}
+
+function audioHeaders(contentType, cacheState, extra = {}) {
+	return {
+		...audioCors(),
+		'content-type': contentType,
+		'accept-ranges': 'bytes',
+		'cache-control': `public, max-age=${AUDIO_CACHE_TTL}`,
+		'x-audio-cache': cacheState,
+		...extra
+	};
+}
+
+/** Parse a single "bytes=start-end" range against a known size. */
+function parseRange(header, size) {
+	if (!header) return null;
+	const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+	if (!m || (m[1] === '' && m[2] === '')) return null;
+	let start, end;
+	if (m[1] === '') {
+		const suffix = Number(m[2]);
+		start = Math.max(0, size - suffix);
+		end = size - 1;
+	} else {
+		start = Number(m[1]);
+		end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+	}
+	if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return { invalid: true };
+	return { start, end };
+}
+
+function rangeResponse(request, bytes, contentType, cacheState) {
+	const size = bytes.length;
+	const range = parseRange(request.headers.get('range'), size);
+	if (range?.invalid) {
+		return new Response(null, {
+			status: 416,
+			headers: { ...audioHeaders(contentType, cacheState), 'content-range': `bytes */${size}` }
+		});
+	}
+	if (range) {
+		const slice = bytes.subarray(range.start, range.end + 1);
+		return new Response(slice, {
+			status: 206,
+			headers: audioHeaders(contentType, cacheState, {
+				'content-length': String(slice.length),
+				'content-range': `bytes ${range.start}-${range.end}/${size}`
+			})
+		});
+	}
+	return new Response(bytes, {
+		status: 200,
+		headers: audioHeaders(contentType, cacheState, { 'content-length': String(size) })
+	});
+}
+
+/** Fetch the whole track from the relay; each try is a fresh relay invocation. */
+async function fetchAudio(env, token) {
+	for (let attempt = 0; attempt < AUDIO_TRIES; attempt++) {
+		if (attempt) await new Promise((resolve) => setTimeout(resolve, Math.min(500, 40 + attempt * 40) + Math.random() * 80));
+		let res;
+		try {
+			res = await relayFetch(env, `/full/${encodeURIComponent(token)}`, {
+				headers: { Accept: '*/*' },
+				signal: AbortSignal.timeout(30000)
+			});
+		} catch {
+			continue;
+		}
+		if (res.ok) {
+			try {
+				const bytes = new Uint8Array(await res.arrayBuffer());
+				const contentType = res.headers.get('content-type') || 'audio/mp4';
+				if (bytes.length && bytes.length <= AUDIO_MAX_BYTES) return { bytes, contentType };
+			} catch {}
+			continue;
+		}
+		await res.arrayBuffer().catch(() => {});
+		// 502 means gated or a flaky upstream fetch; anything else is final.
+		if (res.status !== 502) return null;
+	}
+	return null;
+}
+
+// Concurrent range requests for the same cold track share one download in this isolate.
+const audioDownloads = new Map();
+
+async function serveAudio(request, u, payload, env) {
+	const cache = globalThis.caches?.default;
+	const cacheUrl = new URL(`/__audio-cache/v2/${encodeURIComponent(payload.v)}/${encodeURIComponent(payload.i)}`, u.origin).toString();
+	const cacheKey = cache ? new Request(cacheUrl) : null;
+	if (cache && cacheKey) {
+		try {
+			const hit = await cache.match(cacheKey);
+			if (hit) {
+				const bytes = new Uint8Array(await hit.arrayBuffer());
+				return rangeResponse(request, bytes, hit.headers.get('content-type') || 'audio/mp4', 'HIT');
+			}
+		} catch {}
+	}
+	const token = u.pathname.split('/').filter(Boolean).at(-1) ?? '';
+	let pending = audioDownloads.get(cacheUrl);
+	if (!pending) {
+		pending = fetchAudio(env, token).finally(() => audioDownloads.delete(cacheUrl));
+		audioDownloads.set(cacheUrl, pending);
+	}
+	const track = await pending;
+	if (!track) return reply({ error: 'Audio not available right now' }, 502);
+	if (cache && cacheKey) {
+		try {
+			await cache.put(cacheKey, new Response(track.bytes, {
+				status: 200,
+				headers: {
+					'content-type': track.contentType,
+					'content-length': String(track.bytes.length),
+					'cache-control': `public, max-age=${AUDIO_CACHE_TTL}`
+				}
+			}));
+		} catch {}
+	}
+	return rangeResponse(request, track.bytes, track.contentType, 'MISS');
 }
 
 /* ---- Matching, adapted from the Sheem addon kit (MIT, Copyright (c) 2026 The Sheem authors). ---- */
@@ -230,27 +467,26 @@ function match(want, candidates) {
 
 const UA_ANDROID = 'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip';
 const UA_WEB = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const CTX_ANDROID = { client: { clientName: 'ANDROID', clientVersion: '20.10.38', androidSdkVersion: 30, hl: 'en', gl: 'US' } };
-const CTX_IOS = { client: { clientName: 'IOS', clientVersion: '20.10.4', hl: 'en', gl: 'US', deviceModel: 'iPhone16,2', userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)', osName: 'iPhone', osVersion: '17.5.1.21F90' } };
-const UA_IOS = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)';
 const CTX_WEB = { client: { clientName: 'WEB', clientVersion: '2.20241201.01.00', hl: 'en', gl: 'US', clientScreen: 'EMBED' } };
 const DEEZER = 'https://api.deezer.com';
 
-/**
- * Optional relay for YouTube API calls. When globalThis.SHEEM_YT_RELAY is set
- * (a Cloudflare Worker forwarder), YouTube requests are routed through it so a
- * datacenter IP is not bot-detected by YouTube's player endpoint. Left unset on
- * Cloudflare Workers, where the egress IP is already clean.
- */
-const yt = (url) => {
-	const relay = globalThis.SHEEM_YT_RELAY;
-	return relay ? `${relay.replace(/\/+$/, '')}/?u=${encodeURIComponent(url)}` : url;
+// IOS_PRODUCER returns direct audio URLs (itags 139/140) without a PO token
+// or the 60 second cap that YouTube puts on ANDROID/IOS streams.
+const IOS_PRODUCER_UA = 'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+const IOS_PRODUCER_CLIENT = {
+	clientName: 'IOS_PRODUCER',
+	clientVersion: '0.147.945',
+	deviceMake: 'Apple',
+	deviceModel: 'iPhone16,2',
+	userAgent: IOS_PRODUCER_UA,
+	osName: 'iPhone',
+	osVersion: '18.3.2.22D82'
 };
 
-async function postJson(url, body, ua = UA_ANDROID) {
+async function postJson(url, body, ua = UA_ANDROID, env = {}) {
 	let res;
 	try {
-		res = await fetch(url, {
+		res = await relayFetch(env, `/?u=${encodeURIComponent(url)}`, {
 			method: 'POST',
 			headers: {
 				'Content-Type': 'application/json',
@@ -266,7 +502,7 @@ async function postJson(url, body, ua = UA_ANDROID) {
 				'X-YouTube-Client-Version': '20.10.38'
 			},
 			body: JSON.stringify(body),
-			signal: AbortSignal.timeout(10000)
+			signal: AbortSignal.timeout(15000)
 		});
 	} catch {
 		throw new Failed(502, 'YouTube did not answer');
@@ -301,20 +537,20 @@ async function getJson(url, ttl = 600) {
 }
 
 /** Search YouTube Music and shape the results as candidates for `match`. */
-async function ytSearch(query, limit = 10) {
+async function ytSearch(query, env = {}, limit = 10) {
 	// Try music.youtube.com first, fall back to www.youtube.com if blocked.
 	let data;
 	try {
 		data = await postJson('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
 			context: CTX_WEB,
 			query
-		}, UA_WEB);
+		}, UA_WEB, env);
 	} catch (e) {
 		if (!(e instanceof Failed) || e.status !== 502) throw e;
 		data = await postJson('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
 			context: CTX_WEB,
 			query
-		}, UA_WEB);
+		}, UA_WEB, env);
 	}
 	const vids = [];
 	const walk = (node) => {
@@ -359,12 +595,12 @@ async function resolveWant(want) {
 }
 
 /** Find the YouTube videos that are the same recording, best first. */
-async function findVideo(want) {
+async function findVideo(want, env = {}) {
 	const title = parse(want.title, want.artists).core;
 	if (!title) return [];
 	const queries = [[title, want.artists?.[0]].filter(Boolean).join(' '), title];
 	for (const query of [...new Set(queries)]) {
-		const found = match(want, await ytSearch(query));
+		const found = match(want, await ytSearch(query, env));
 		if (found.length) {
 			const seen = new Set();
 			return found.filter((v) => !seen.has(v.id) && seen.add(v.id));
@@ -374,26 +610,73 @@ async function findVideo(want) {
 }
 
 /** Every playable audio link for a YouTube video id, best quality first. */
-async function streamLinks(id) {
-	// YouTube's bot gate ("Sign in to confirm you're not a bot") answers per
-	// egress window, so the player calls are fired in parallel waves: concurrent
-	// relay trips land on different windows, and a second wave after a pause
-	// catches the flip when a whole wave was gated. ANDROID answers best, IOS
-	// is the fallback client.
-	const player = (context, ua) => postJson(yt('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'), { context, videoId: id }, ua);
-	const hasFormats = (d) => (d?.streamingData?.adaptiveFormats ?? []).length > 0;
+async function streamLinks(id, env) {
+	const target = 'https://www.youtube.com/youtubei/v1/player?' + new URLSearchParams({
+		prettyPrint: 'false',
+		videoId: id,
+		contentCheckOk: 'true',
+		racyCheckOk: 'true'
+	});
+	const body = {
+		context: { client: { ...IOS_PRODUCER_CLIENT, hl: 'en', gl: 'US', timeZone: 'UTC', utcOffsetMinutes: 0 } },
+		videoId: id,
+		contentCheckOk: true,
+		racyCheckOk: true,
+		playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } }
+	};
+	// The Origin/Referer pair and the consent cookie matter: with only
+	// Origin the player answer is gated far more often, and without the
+	// cookie it is gated at all.
+	const headers = {
+		'Content-Type': 'application/json',
+		Accept: '*/*',
+		'Accept-Language': 'en-US,en;q=0.9',
+		'User-Agent': IOS_PRODUCER_UA,
+		Origin: 'https://www.youtube.com',
+		Referer: 'https://www.youtube.com/',
+		Cookie: 'SOCS=CAI',
+		'X-YouTube-Client-Name': '92',
+		'X-YouTube-Client-Version': IOS_PRODUCER_CLIENT.clientVersion
+	};
+	// YouTube's bot gate answers per egress window ("Sign in to confirm you're
+	// not a bot"). Each retry is a fresh relay invocation, so it gets a new
+	// egress connection and a new chance past the gate. Good answers are cached
+	// by the relay for an hour.
+	const gated = (data) => data?.playabilityStatus?.status === 'LOGIN_REQUIRED'
+		&& /not a bot/i.test(String(data?.playabilityStatus?.reason || ''));
 	let data;
-	for (let round = 0; round < 2 && !hasFormats(data); round++) {
-		if (round) await new Promise((resolve) => setTimeout(resolve, 2000));
-		for (const answer of await Promise.allSettled([
-			player(CTX_ANDROID, UA_ANDROID), player(CTX_ANDROID, UA_ANDROID),
-			player(CTX_IOS, UA_IOS), player(CTX_IOS, UA_IOS)
-		])) {
-			if (answer.status !== 'fulfilled') continue;
-			if (hasFormats(answer.value)) { data = answer.value; break; }
-			data ??= answer.value; // keep the first complete answer as a fallback
+	// YouTube answers each fresh relay invocation independently (about two
+	// thirds get through the bot gate), so give a song more attempts than the
+	// cache TTL and keep moving across the relay hosts.
+	for (let attempt = 0; attempt < 18; attempt++) {
+		// Back off and jitter: the bot gate fails in correlated windows, so
+		// spreading ~18 tries over a few seconds beats 18 tries in half a
+		// second that all share the same bad draw.
+		if (attempt) await new Promise((resolve) => setTimeout(resolve, Math.min(400, 30 + attempt * 20) + Math.random() * 60));
+		let res;
+		try {
+			res = await relayFetch(env, `/?u=${encodeURIComponent(target)}`, {
+				method: 'POST',
+				headers,
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(15000)
+			});
+		} catch {
+			continue;
 		}
+		if (!res.ok) {
+			await res.arrayBuffer().catch(() => {});
+			// A 4xx from the relay means a broken host or route, not an
+			// unavailable video: keep retrying on the next relay host.
+			continue;
+		}
+		data = await res.json().catch(() => null);
+		const audioN = (data?.streamingData?.adaptiveFormats ?? []).filter((f) => f?.url && (f.mimeType ?? '').includes('audio')).length;
+		if (audioN) break;
+		if (data && !gated(data)) return []; // this video itself is unavailable
+		data = null;
 	}
+	if (!data) return [];
 	const formats = data?.streamingData?.adaptiveFormats ?? [];
 	const audio = formats.filter((f) => f?.url && (f.mimeType ?? '').includes('audio'));
 	// Deduplicate by itag+container, keep highest bitrate.
@@ -411,21 +694,15 @@ async function streamLinks(id) {
 		seen.add(url);
 		const mime = (f.mimeType ?? '').split(';')[0].trim();
 		const format = mime.includes('webm') ? 'webm' : mime.includes('mp4') ? 'mp4' : 'audio';
-		// Parse expire from URL if present.
-		let expires = now + 3600;
-		try {
-			const exp = new URL(url).searchParams.get('expire');
-			if (exp) expires = Math.min(Number(exp), now + 21600);
-		} catch {}
 		out.push({
 			url,
+			itag: f.itag,
 			format,
 			bitrate: Math.round((Number(f.bitrate) || 0) / 1000) || undefined,
 			label: f.audioQuality ?? undefined,
-			expires
+			expires: now + 21600
 		});
 	}
-	// Limit to reasonable number, prefer higher bitrates but keep container diversity.
 	return out.slice(0, 12);
 }
 
@@ -437,16 +714,32 @@ export default addon({
 		description: 'Play songs from YouTube Music, matched by Deezer track',
 		resources: ['stream']
 	},
-	async stream(want) {
+	async stream(want, url, env) {
 		// Fill gaps from the Deezer track first, so a bare Deezer id still finds a song.
 		const w = await resolveWant(want);
 		if (!w.title) return [];
-		const videos = await findVideo(w);
+		const videos = await findVideo(w, env);
 		// Walk the ranked matches until one video's player answers with streams;
 		// one gated or unavailable video should not sink the whole song.
 		for (const video of videos) {
-			const streams = await streamLinks(video.id);
-			if (streams.length) return streams;
+			const streams = await streamLinks(video.id, env);
+			if (streams.length) {
+				const host = url?.host || 'sheem-youtube.streamflix-one.workers.dev';
+				const out = [];
+				for (const s of streams) {
+					// Seal the video id and itag into an opaque link; the client never
+					// sees the YouTube CDN or any query string it could tamper with.
+					const token = await sealAudio({ v: video.id, i: s.itag, e: s.expires }, env?.AUDIO_SECRET);
+					out.push({
+						url: `https://${host}/audio/${token}`,
+						format: s.format,
+						bitrate: s.bitrate,
+						label: s.label,
+						expires: s.expires
+					});
+				}
+				return out;
+			}
 		}
 		return [];
 	}
